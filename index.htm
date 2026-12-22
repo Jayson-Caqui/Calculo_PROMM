@@ -60,6 +60,9 @@
       
       <!-- Actions Bar -->
       <div class="flex items-center gap-2 flex-wrap">
+        <button onclick="ocrOpen()" class="flex items-center gap-1.5 px-3.5 py-2 bg-slate-800 hover:bg-slate-900 text-white text-sm font-semibold rounded-lg shadow-sm">
+          <i class="ph ph-image text-lg"></i><span>Subir imagen</span>
+        </button>
         <button onclick="addUnit()" class="flex items-center gap-1.5 px-3.5 py-2 bg-blue-600 hover:bg-blue-700 active:bg-blue-800 text-white text-sm font-semibold rounded-lg shadow-sm transition-all">
           <i class="ph ph-plus-circle text-lg"></i>
           <span>Agregar Unidad</span>
@@ -625,6 +628,288 @@
 
     // Initialize application
     window.onload = init;
+  </script>
+
+  <!-- Carga de notas desde imagen (OCR) -->
+  <div id="ocrModal" class="hidden fixed inset-0 z-40 bg-slate-900/50 p-3 overflow-y-auto">
+    <div class="bg-white max-w-2xl mx-auto my-6 rounded-2xl p-5 flex flex-col gap-3 text-sm">
+      <div class="flex justify-between items-center">
+        <h2 class="font-bold text-slate-900">Cargar notas desde imagen</h2>
+        <button onclick="ocrClose()" class="px-2 text-slate-500" aria-label="Cerrar">✕</button>
+      </div>
+      <label id="ocrDrop" class="block border-2 border-dashed border-slate-300 rounded-xl p-5 text-center cursor-pointer hover:bg-slate-50">
+        Elige una o varias fotos o capturas, arrástralas aquí o pégalas con Ctrl+V
+        <input id="ocrFile" type="file" accept="image/*" multiple class="block mx-auto mt-2 text-xs">
+      </label>
+      <p id="ocrStatus" class="text-blue-700 font-medium"></p>
+      <p class="text-xs text-slate-500">Texto leído, una evaluación por línea. Corrígelo si hace falta. Ejemplo:<br>Unidad 1 40%<br>Examen Parcial 15 60%<br>Tareas 18 40%</p>
+      <textarea id="ocrText" rows="7" oninput="ocrPreview()" class="w-full border border-slate-300 rounded-lg p-2 text-xs"></textarea>
+      <div id="ocrResult" class="text-xs"></div>
+      <label class="flex items-center gap-2"><input type="checkbox" id="ocrReplace" checked> Reemplazar las unidades actuales</label>
+      <button onclick="ocrApply()" class="py-2 bg-blue-600 text-white font-semibold rounded-lg">Cargar notas</button>
+    </div>
+  </div>
+  <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js"></script>
+  <script>
+    // PARSER-START
+    function ocrParse(text, max) {
+      const units = [];
+      let current = null;
+      const toNum = t => parseFloat(t.replace(',', '.'));
+      // Signos % mal leídos (°/o, o/o) y decimales 0.25 = 25%
+      text = text.replace(/(\d)\s*(?:[°º]\/[o0]|[o0]\/[o0]|％)/gi, '$1%')
+        .replace(/(^|[\s(:|x*])(0?[.,]\d+)(?![\d%])/gm, (m, a, n) => {
+          const v = parseFloat(n.replace(',', '.'));
+          return v > 0 ? `${a}${+(v * 100).toFixed(2)}%` : m;
+        });
+      // ¿La columna del peso va antes que la de la nota?
+      const weightFirst = text.split('\n').some(l => /(peso|porcentaje|ponderaci|%).*(nota|calificaci)/i.test(l) && !/\d/.test(l));
+      text.split(/\n/).forEach(raw => {
+        let line = raw.replace(/[|\[\]_=;]+/g, ' ').replace(/\s+/g, ' ').trim();
+        if (!line) return;
+        let weight = null;
+        const pct = line.match(/(\d+(?:[.,]\d+)?)\s*%/);
+        if (pct) { weight = toNum(pct[1]); line = line.replace(pct[0], ' '); }
+        if (/^[^a-z0-9]*(?:(?:[ivxl1|]{1,4}|\d+\s*(?:°|º|ª|era?|ra|da|do|ta|to)?\.?|primera?|segunda?|tercera?|cuarta?|quinta?)\s+)?(?:unidad|u\s*\d\b)/i.test(line)) {
+          current = { name: line.replace(/[\s:\-()]+$/, ''), weight: weight || 0, subNotes: [] };
+          units.push(current);
+          return;
+        }
+        const nums = [...line.matchAll(/(^|[\s:(\-])(\d+(?:[.,]\d+)?)(?=$|[\s)])/g)]
+          .map(m => ({ i: m.index + m[1].length, t: m[2], v: toNum(m[2]) }));
+        // "Parcial 1": ese número es parte del nombre
+        if (nums.length && /(parcial|pr[aá]ctica|examen|tarea|evaluaci[oó]n|trabajo|control|pc)\s*$/i.test(line.slice(0, nums[0].i))
+            && nums.length > 1 && /^\d$/.test(nums[0].t)) nums.shift();
+        let note = null, used = null;
+        if (weight === null && nums.length > 1) {
+          let [a, b] = nums.slice(-2);
+          used = a;
+          if (b.v <= max && (weightFirst || a.v > max)) [a, b] = [b, a];
+          note = a.v; weight = b.v;
+        } else if (nums.length) {
+          used = nums[nums.length - 1];
+          if (weight === null && used.v > max && used.v <= 100) weight = used.v;
+          else note = used.v;
+        }
+        // Peso solo en su renglón: pertenece a la evaluación anterior
+        const prev = current && current.subNotes[current.subNotes.length - 1];
+        if (note === null && weight !== null && !/[a-záéíóúñ]{3}/i.test(line) && prev && !prev.weight) {
+          prev.weight = weight;
+          return;
+        }
+        if (note === null && weight === null) return;
+        if (note !== null && note > max) note = 0;
+        const name = (used ? line.slice(0, used.i) : line).replace(/[\s:\-()]+$/, '').trim() || 'Evaluación';
+        const full = current && current.subNotes.reduce((t, n) => t + n.weight, 0) >= 99.99;
+        if (!current || full) { current = { name: `Unidad ${units.length + 1}`, weight: 0, subNotes: [] }; units.push(current); }
+        current.subNotes.push({ name, note: note || 0, weight: weight || 0 });
+      });
+      const out = units.filter(u => u.subNotes.length);
+      if (out.length === 1 && !out[0].weight) out[0].weight = 100;
+      return out;
+    }
+    // PARSER-END
+    const $ocr = id => document.getElementById(id);
+    function ocrOpen() { $ocr('ocrModal').classList.remove('hidden'); }
+    function ocrClose() { $ocr('ocrModal').classList.add('hidden'); }
+
+    async function ocrPrepare(file) {
+      const img = await createImageBitmap(file);
+      const k = Math.min(2.5, Math.max(1, 2000 / img.width));
+      const c = document.createElement('canvas');
+      c.width = img.width * k; c.height = img.height * k;
+      const x = c.getContext('2d');
+      x.filter = 'grayscale(1) contrast(1.3)';
+      x.drawImage(img, 0, 0, c.width, c.height);
+      return c;
+    }
+
+    let ocrBusy = false;
+    async function ocrRead(files) {
+      const images = [...files].filter(f => f.type.startsWith('image/'));
+      if (!images.length || ocrBusy) return;
+      ocrBusy = true;
+      let worker;
+      try {
+        $ocr('ocrStatus').textContent = 'Preparando el lector (necesita internet)…';
+        worker = await Tesseract.createWorker('spa');
+        await worker.setParameters({ preserve_interword_spaces: '1' });
+        for (let i = 0; i < images.length; i++) {
+          $ocr('ocrStatus').textContent = `Leyendo imagen ${i + 1} de ${images.length}…`;
+          const { data } = await worker.recognize(await ocrPrepare(images[i]));
+          $ocr('ocrText').value += data.text.trim() + '\n';
+        }
+        $ocr('ocrStatus').textContent = 'Listo. Revisa los datos antes de cargar.';
+      } catch (e) {
+        $ocr('ocrStatus').textContent = 'No se pudo leer la imagen. Revisa tu conexión o escribe el texto abajo.';
+      }
+      if (worker) await worker.terminate();
+      ocrBusy = false;
+      $ocr('ocrFile').value = '';
+      ocrPreview();
+    }
+
+    function ocrPreview() {
+      const box = $ocr('ocrResult');
+      const units = ocrParse($ocr('ocrText').value, state.maxScale);
+      box.textContent = units.length ? '' : 'Aún no se detectan notas.';
+      units.forEach(u => {
+        const p = document.createElement('p');
+        p.style.whiteSpace = 'pre-line';
+        p.className = 'mb-2';
+        p.textContent = `${u.name} (${u.weight}%)\n` + u.subNotes.map(s => `   ${s.name}: nota ${s.note}, peso ${s.weight}%`).join('\n');
+        box.appendChild(p);
+      });
+    }
+
+    function ocrApply() {
+      const units = ocrParse($ocr('ocrText').value, state.maxScale);
+      if (!units.length) { ocrPreview(); return; }
+      units.forEach(u => {
+        u.id = generateId('u');
+        u.subNotes.forEach(s => s.id = generateId('sn'));
+      });
+      state.units = $ocr('ocrReplace').checked ? units : state.units.concat(units);
+      render();
+      ocrClose();
+      $ocr('ocrText').value = '';
+      $ocr('ocrResult').textContent = '';
+      showToast('Notas cargadas. Revisa los porcentajes y pulsa Guardar.');
+    }
+
+    $ocr('ocrFile').addEventListener('change', e => ocrRead(e.target.files));
+    $ocr('ocrDrop').addEventListener('dragover', e => e.preventDefault());
+    $ocr('ocrDrop').addEventListener('drop', e => { e.preventDefault(); ocrRead(e.dataTransfer.files); });
+    document.addEventListener('paste', e => {
+      if (!$ocr('ocrModal').classList.contains('hidden') && e.clipboardData.files.length) ocrRead(e.clipboardData.files);
+    });
+  </script>
+
+  <!-- Mover notas entre unidades -->
+  <div id="moveZone" class="hidden fixed bottom-4 inset-x-4 z-30 border-2 border-dashed border-blue-500 bg-blue-50 rounded-xl p-5 text-center text-sm font-semibold text-blue-700">Suelta aquí (o fuera de las unidades) para crear una unidad nueva</div>
+  <script>
+    // MOVE-START
+    function moveNote(fromId, noteId, toId) {
+      const from = state.units.find(u => u.id === fromId);
+      const note = from && from.subNotes.find(n => n.id === noteId);
+      if (!note || fromId === toId) return;
+      let to = state.units.find(u => u.id === toId);
+      if (!to) {
+        to = { id: generateId('u'), name: note.name, weight: 0, subNotes: [] };
+        state.units.push(to);
+        note.weight = 100;
+      }
+      from.subNotes = from.subNotes.filter(n => n !== note);
+      to.subNotes.push(note);
+      render();
+    }
+    // MOVE-END
+
+    let dragged = null;
+    function decorateMoves() {
+      const cards = document.getElementById('unitsContainer').children;
+      state.units.forEach((unit, i) => {
+        cards[i].dataset.unit = unit.id;
+        cards[i].querySelectorAll('tbody tr').forEach((row, j) => {
+          const note = unit.subNotes[j];
+          const cell = row.lastElementChild;
+          cell.style.whiteSpace = 'nowrap';
+
+          const handle = document.createElement('span');
+          handle.textContent = '⠿';
+          handle.title = 'Arrastra para mover esta nota';
+          handle.className = 'cursor-grab text-slate-400 text-lg px-1';
+          handle.draggable = true;
+          handle.addEventListener('dragstart', e => {
+            dragged = { from: unit.id, note: note.id };
+            e.dataTransfer.setData('text/plain', note.name);
+            e.dataTransfer.setDragImage(row, 20, 20);
+            setTimeout(() => document.getElementById('moveZone').classList.remove('hidden'));
+          });
+          handle.addEventListener('dragend', () => {
+            dragged = null;
+            document.getElementById('moveZone').classList.add('hidden');
+          });
+
+          const select = document.createElement('select');
+          select.className = 'w-20 text-xs border border-slate-200 rounded mr-1';
+          select.add(new Option('Mover a…', ''));
+          state.units.filter(u => u !== unit).forEach(u => select.add(new Option(u.name, u.id)));
+          select.add(new Option('Nueva unidad', 'new'));
+          select.addEventListener('change', () => moveNote(unit.id, note.id, select.value));
+
+          cell.prepend(handle, select);
+        });
+      });
+    }
+
+    document.addEventListener('dragover', e => { if (dragged) e.preventDefault(); });
+    document.addEventListener('drop', e => {
+      if (!dragged) return;
+      e.preventDefault();
+      const card = e.target.closest && e.target.closest('[data-unit]');
+      const move = dragged;
+      dragged = null;
+      document.getElementById('moveZone').classList.add('hidden');
+      moveNote(move.from, move.note, card ? card.dataset.unit : 'new');
+    });
+
+    const baseRender = render;
+    // PRESET-START
+    const PRESETS = {
+      2: [[50, 50], [60, 40], [40, 60], [70, 30], [30, 70]],
+      3: [[33.33, 33.33, 33.34], [30, 30, 40], [20, 30, 50], [40, 30, 30]],
+      4: [[25, 25, 25, 25], [20, 20, 30, 30], [10, 20, 30, 40]]
+    };
+    function presetsFor(n) {
+      if (PRESETS[n]) return PRESETS[n];
+      const part = Math.floor(10000 / n) / 100;
+      const equal = Array(n).fill(part);
+      equal[n - 1] = +(100 - part * (n - 1)).toFixed(2);
+      return [equal];
+    }
+    function autoWeights() {
+      state.units.forEach(u => { if (u.subNotes.length === 1) u.subNotes[0].weight = 100; });
+    }
+    // PRESET-END
+    function decoratePresets() {
+      const cards = document.getElementById('unitsContainer').children;
+      state.units.forEach((unit, i) => {
+        if (unit.subNotes.length < 2) return;
+        const bar = document.createElement('div');
+        bar.className = 'px-4 pb-4 flex flex-wrap items-center gap-2 text-xs';
+        bar.append('Repartir pesos:');
+        presetsFor(unit.subNotes.length).forEach(values => {
+          const b = document.createElement('button');
+          const on = values.every((v, j) => unit.subNotes[j].weight === v);
+          b.className = 'px-2.5 py-1 rounded-lg border font-semibold ' +
+            (on ? 'bg-blue-600 text-white border-blue-600' : 'bg-white text-slate-700 border-slate-300 hover:bg-blue-50');
+          b.textContent = values.every(v => Math.abs(v - values[0]) < 0.1)
+            ? 'Partes iguales' : values.map(v => v + '%').join(' / ');
+          b.onclick = () => { values.forEach((v, j) => unit.subNotes[j].weight = v); render(); };
+          bar.appendChild(b);
+        });
+        cards[i].appendChild(bar);
+      });
+    }
+    function decorateWeightPickers() {
+      document.querySelectorAll('#unitsContainer input[onchange^="updateUnitWeight"], #unitsContainer input[onchange*="\'weight\'"]').forEach(input => {
+        const select = document.createElement('select');
+        select.className = 'ml-1 w-14 text-xs font-semibold text-blue-700 bg-blue-50 border border-blue-200 rounded-lg py-1 cursor-pointer';
+        select.setAttribute('aria-label', 'Elegir peso');
+        select.add(new Option('%▾', ''));
+        [5, 10, 15, 20, 25, 30, 33.33, 35, 40, 45, 50, 60, 70, 80, 90, 100].forEach(v => select.add(new Option(v + '%', v)));
+        select.onchange = () => {
+          input.value = select.value;
+          input.dispatchEvent(new Event('change'));
+          render();
+        };
+        input.after(select);
+        input.parentElement.style.whiteSpace = 'nowrap';
+      });
+    }
+    render = function () { autoWeights(); baseRender(); decorateMoves(); decoratePresets(); decorateWeightPickers(); };
+    if (document.getElementById('unitsContainer').children.length) render();
   </script>
 </body>
 </html>
